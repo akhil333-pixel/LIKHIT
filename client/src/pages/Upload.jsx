@@ -116,7 +116,7 @@ export default function Upload() {
   const [processingMessage, setProcessingMessage] = useState('');
   const [templateDetails, setTemplateDetails] = useState(null);
 
-  // Files partitioned by slotId: { [slotId]: fileObj }
+  // Files partitioned by slotId: { [slotId]: fileObj[] }
   const [slotFiles, setSlotFiles] = useState({});
   // Extra general files
   const [extraFiles, setExtraFiles] = useState([]);
@@ -157,48 +157,56 @@ export default function Upload() {
   const ALLOWED_EXTS = ['.jpg', '.jpeg', '.png', '.pdf'];
   const MAX_SLOT_SIZE = 10 * 1024 * 1024;
 
-  // Handle slot file upload
+  // Handle slot file upload (supports multiple photos per slot, e.g. Aadhaar front + back)
   const handleSlotFileChange = (slotId, e, party) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const selected = Array.from(e.target.files || []);
+    if (selected.length === 0) return;
     e.target.value = '';
 
     clearErrors();
-    const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
-    if (!ALLOWED_TYPES.includes(file.type) && !ALLOWED_EXTS.includes(ext)) {
-      addError(`"${file.name}" is not a supported file type. Please upload JPG, PNG, or PDF.`);
-      return;
-    }
-    if (file.size > MAX_SLOT_SIZE) {
-      addError(`"${file.name}" exceeds the 10 MB size limit.`);
-      return;
+    const validFiles = [];
+    for (const file of selected) {
+      const ext = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
+      if (!ALLOWED_TYPES.includes(file.type) && !ALLOWED_EXTS.includes(ext)) {
+        addError(`"${file.name}" is not a supported file type. Please upload JPG, PNG, or PDF.`);
+        continue;
+      }
+      if (file.size > MAX_SLOT_SIZE) {
+        addError(`"${file.name}" exceeds the 10 MB size limit.`);
+        continue;
+      }
+      validFiles.push({
+        id: `${slotId}-${file.name}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        size: file.size,
+        type: file.type,
+        preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
+        raw: file,
+        slotId,
+        assignedRole: party || 'landlord',
+      });
     }
 
-    const wrappedFile = {
-      id: `${slotId}-${file.name}-${Date.now()}`,
-      name: file.name,
-      size: file.size,
-      type: file.type,
-      preview: file.type.startsWith('image/') ? URL.createObjectURL(file) : null,
-      raw: file,
-      slotId,
-      assignedRole: party || 'landlord',
-    };
+    if (validFiles.length === 0) return;
 
-    setSlotFiles((prev) => {
-      if (prev[slotId]?.preview) URL.revokeObjectURL(prev[slotId].preview);
-      return {
-        ...prev,
-        [slotId]: wrappedFile,
-      };
-    });
+    setSlotFiles((prev) => ({
+      ...prev,
+      [slotId]: [...(prev[slotId] || []), ...validFiles],
+    }));
   };
 
-  const handleRemoveSlotFile = (slotId) => {
+  const handleRemoveSlotFile = (slotId, fileId) => {
     setSlotFiles((prev) => {
-      if (prev[slotId]?.preview) URL.revokeObjectURL(prev[slotId].preview);
+      const current = prev[slotId] || [];
+      const target = current.find((f) => f.id === fileId);
+      if (target?.preview) URL.revokeObjectURL(target.preview);
+      const remaining = current.filter((f) => f.id !== fileId);
       const next = { ...prev };
-      delete next[slotId];
+      if (remaining.length === 0) {
+        delete next[slotId];
+      } else {
+        next[slotId] = remaining;
+      }
       return next;
     });
   };
@@ -213,7 +221,8 @@ export default function Upload() {
   };
 
   // Check required slots completion
-  const totalUploadedCount = Object.keys(slotFiles).length + extraFiles.length;
+  const totalUploadedCount =
+    Object.values(slotFiles).reduce((sum, list) => sum + list.length, 0) + extraFiles.length;
 
   const handleProcess = useCallback(async () => {
     if (totalUploadedCount === 0) {
@@ -225,16 +234,20 @@ export default function Upload() {
     setProcessing(true);
 
     try {
-      // Gather all files with metadata
+      // Gather all files with metadata (flattening multi-photo slots)
       const allFileObjects = [
-        ...Object.values(slotFiles),
+        ...Object.values(slotFiles).flat(),
         ...extraFiles,
       ];
 
       setProcessingMessage('Uploading documents…');
       const rawFiles = allFileObjects.map((f) => f.raw).filter(Boolean);
       const uploadResult = await api.uploadFiles(rawFiles);
-      const serverFiles = uploadResult.data?.files || uploadResult.files || [];
+      const serverFiles = (uploadResult.data?.files || uploadResult.files || []).map((sf, idx) => ({
+        ...sf,
+        slotId: allFileObjects[idx]?.slotId || null,
+        assignedRole: allFileObjects[idx]?.assignedRole || null,
+      }));
 
       // Step 2: Extract data via AI
       setProcessingMessage('AI is analyzing your documents with Gemini…');
@@ -354,8 +367,8 @@ export default function Upload() {
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {expectedSlots.map((slot, idx) => {
-            const uploadedFile = slotFiles[slot.slotId];
-            const isFilled = Boolean(uploadedFile);
+            const uploadedList = slotFiles[slot.slotId] || [];
+            const isFilled = uploadedList.length > 0;
 
             return (
               <div
@@ -382,7 +395,7 @@ export default function Upload() {
 
                     {isFilled ? (
                       <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-100/70 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-800 px-2 py-0.5 rounded-full">
-                        <CheckCircle2 size={12} /> Ready
+                        <CheckCircle2 size={12} /> {uploadedList.length} {uploadedList.length === 1 ? 'File' : 'Files'} Ready
                       </span>
                     ) : slot.required ? (
                       <span className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 px-2 py-0.5 rounded-full">
@@ -396,54 +409,74 @@ export default function Upload() {
                   </div>
 
                   <p className="text-xs text-gray-500 dark:text-slate-400 mb-4 leading-relaxed">
-                    {slot.description || 'Upload clear Aadhaar, PAN card, or Government Photo ID.'}
+                    {slot.description || 'Upload clear Aadhaar (front & back photos), PAN card, or Government Photo ID.'}
                   </p>
 
                   {/* Upload State */}
                   {isFilled ? (
-                    <div className="p-3.5 rounded-xl bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-3 shadow-xs">
-                      <div className="flex items-center gap-3 overflow-hidden">
-                        {uploadedFile.preview ? (
-                          <img
-                            src={uploadedFile.preview}
-                            alt="Preview"
-                            className="w-10 h-10 object-cover rounded-lg border border-gray-200 dark:border-slate-700 shrink-0"
-                          />
-                        ) : (
-                          <div className="w-10 h-10 rounded-lg bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
-                            <FileText size={20} />
+                    <div className="space-y-2.5">
+                      {uploadedList.map((uploadedFile) => (
+                        <div
+                          key={uploadedFile.id}
+                          className="p-3 rounded-xl bg-white dark:bg-slate-800 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between gap-3 shadow-xs"
+                        >
+                          <div className="flex items-center gap-3 overflow-hidden">
+                            {uploadedFile.preview ? (
+                              <img
+                                src={uploadedFile.preview}
+                                alt="Preview"
+                                className="w-10 h-10 object-cover rounded-lg border border-gray-200 dark:border-slate-700 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-10 h-10 rounded-lg bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 flex items-center justify-center shrink-0">
+                                <FileText size={20} />
+                              </div>
+                            )}
+                            <div className="overflow-hidden">
+                              <p className="text-xs font-semibold text-navy-950 dark:text-white truncate max-w-[180px]">
+                                {uploadedFile.name}
+                              </p>
+                              <p className="text-[11px] text-gray-400 dark:text-slate-400">
+                                {getFileSize(uploadedFile.size)}
+                              </p>
+                            </div>
                           </div>
-                        )}
-                        <div className="overflow-hidden">
-                          <p className="text-xs font-semibold text-navy-950 dark:text-white truncate max-w-[180px]">
-                            {uploadedFile.name}
-                          </p>
-                          <p className="text-[11px] text-gray-400 dark:text-slate-400">
-                            {getFileSize(uploadedFile.size)}
-                          </p>
-                        </div>
-                      </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveSlotFile(slot.slotId)}
-                        className="p-1.5 rounded-lg text-gray-400 hover:text-red-500 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
-                        title="Remove file"
-                      >
-                        <Trash2 size={16} />
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveSlotFile(slot.slotId, uploadedFile.id)}
+                            className="p-1.5 rounded-lg text-gray-400 hover:text-red-500 dark:hover:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors cursor-pointer"
+                            title="Remove file"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </div>
+                      ))}
+
+                      <label className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border border-dashed border-emerald-300 dark:border-emerald-700 hover:border-primary-500 bg-white/70 dark:bg-slate-800/50 hover:bg-primary-50/30 text-xs font-semibold text-primary-700 dark:text-primary-300 transition-all cursor-pointer">
+                        <Plus size={14} />
+                        Add Back Side / Another Photo
+                        <input
+                          type="file"
+                          multiple
+                          accept=".pdf,.png,.jpg,.jpeg"
+                          onChange={(e) => handleSlotFileChange(slot.slotId, e, slot.party)}
+                          className="hidden"
+                        />
+                      </label>
                     </div>
                   ) : (
                     <label className="flex flex-col items-center justify-center p-6 rounded-xl border border-dashed border-gray-300 dark:border-slate-700 hover:border-primary-500 dark:hover:border-primary-400 bg-gray-50/60 dark:bg-slate-800/60 hover:bg-primary-50/30 dark:hover:bg-slate-800 transition-all cursor-pointer group text-center">
                       <UploadCloud size={28} className="text-gray-400 dark:text-slate-400 group-hover:text-primary-500 mb-2 transition-colors" />
                       <span className="text-xs font-semibold text-navy-800 dark:text-slate-200 group-hover:text-primary-700 dark:group-hover:text-primary-300">
-                        Select Document for {slot.label.split('(')[0].trim()}
+                        Select Document(s) for {slot.label.split('(')[0].trim()}
                       </span>
                       <span className="text-[10px] text-gray-400 dark:text-slate-400 mt-1">
-                        PDF, JPG, or PNG (up to 10MB)
+                        Select 1 or more photos (e.g. Front & Back) or PDF (up to 10MB each)
                       </span>
                       <input
                         type="file"
+                        multiple
                         accept=".pdf,.png,.jpg,.jpeg"
                         onChange={(e) => handleSlotFileChange(slot.slotId, e, slot.party)}
                         className="hidden"
