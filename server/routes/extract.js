@@ -25,6 +25,8 @@ const extractRequestSchema = z.object({
         path: z.string().min(1),
         originalName: z.string().optional(),
         type: z.string().optional().default('unknown'),
+        slotId: z.string().nullable().optional(),
+        assignedRole: z.string().nullable().optional(),
       }),
     )
     .min(1, 'At least one file is required.'),
@@ -54,6 +56,8 @@ router.post('/', async (req, res, next) => {
       return {
         filePath: resolved,
         originalName: f.originalName || f.id,
+        slotId: f.slotId || null,
+        assignedRole: f.assignedRole || null,
       };
     });
 
